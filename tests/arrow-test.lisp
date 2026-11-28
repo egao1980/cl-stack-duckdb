@@ -253,11 +253,14 @@
     (ok (equal '((0)) (rows c "SELECT count(*) FROM (SELECT * FROM big EXCEPT ALL SELECT * FROM back)")))
     #+sbcl
     (flet ((consed (sql)
-             (let ((before (sb-ext:get-bytes-consed)))
-               (stack-duckdb-arrow:do-arrow-batches (b c sql) b)
-               (- (sb-ext:get-bytes-consed) before))))
+             (let ((batches 0)
+                   (before (sb-ext:get-bytes-consed)))
+               (stack-duckdb-arrow:do-arrow-batches (b c sql) (incf batches))
+               (values (- (sb-ext:get-bytes-consed) before) batches))))
       (consed "SELECT i, d FROM big")
-      (let ((small (consed "SELECT i, d FROM big LIMIT 100000"))
-            (large (consed "SELECT i, d FROM big")))
-        (ok (< (/ large 1000000) 8) (format nil "~,2f bytes consed per row" (/ large 1000000)))
-        (ok (< large (* 15 (max small 1))) "consing grows with chunks, not values")))))
+      (multiple-value-bind (bytes batches) (consed "SELECT i, d FROM big")
+        (ok (< (/ bytes 1000000) 8) (format nil "~,2f bytes consed per row" (/ bytes 1000000)))
+        ;; DuckDB's chunk sizes vary with its threads; what must not grow is
+        ;; the allocation per chunk (headers, no per-value work).
+        (ok (< (/ bytes batches) 8192)
+            (format nil "~d bytes consed per batch (~d batches)" (round bytes batches) batches))))))
