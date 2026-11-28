@@ -4,7 +4,7 @@
   :author "egao1980"
   :license "MIT"
   :defsystem-depends-on ("asdf-native")
-  :depends-on ("uiop" "cffi")
+  :depends-on ("uiop" "cffi" "float-features")
   :serial t
   :pathname "src"
   :components ((:file "package")
@@ -21,7 +21,7 @@
   :properties (:cl-repo (:provides ("cl-stack-duckdb"))))
 
 (defsystem "cl-stack-duckdb/tests"
-  :depends-on ("cl-stack-duckdb" "rove")
+  :depends-on ("cl-stack-duckdb" "rove" "float-features")
   :pathname "tests"
   :serial t
   :components ((:file "package")

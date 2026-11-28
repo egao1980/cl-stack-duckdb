@@ -78,3 +78,18 @@
                (handler-bind ((ddb:duckdb-unsupported-type
                                 (lambda (e) (declare (ignore e)) (use-value :skipped))))
                  (one c "SELECT '101'::BIT"))))))
+
+(deftest float-edge-values-under-lisp-fp-traps
+  "SBCL on x86-64 and Windows runs with FP traps enabled; DuckDB's own float
+   work (and its worker threads) must not trap. Inf / NaN come back as Lisp
+   float infinities / NaNs."
+  (with-conn (c)
+    (ok (= 49999.5d0 (one c "SELECT avg(i::DOUBLE) FROM range(100000) t(i)"))
+        "parallel aggregate")
+    (ok (equal '((7 7)) (rows c "SELECT count(*), count(x) FROM (SELECT sqrt(i::DOUBLE) / 3 AS x FROM range(7) t(i))"))
+        "inexact intermediates")
+    (let ((row (first (rows c "SELECT 'inf'::DOUBLE, '-inf'::DOUBLE, 'nan'::DOUBLE, 1e308::DOUBLE * 10"))))
+      (ok (float-features:float-infinity-p (first row)))
+      (ok (float-features:float-infinity-p (second row)))
+      (ok (float-features:float-nan-p (third row)))
+      (ok (float-features:float-infinity-p (fourth row)) "overflow is +inf"))))
