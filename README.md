@@ -40,10 +40,22 @@ sql-protocol driver is `sql-backend-duckdb` (separate repo).
   (stack-duckdb-arrow:append-arrow-table conn "copy" tb :create t)) ; back into DuckDB
 ```
 
-- `query-arrow` / `result-to-arrow`: one record batch per data chunk. DECIMAL keeps precision and scale, HUGEINT is `decimal(38, 0)`, DATE `date32`, TIME `time64 µs`, TIMESTAMP* `timestamp` in its unit (TIMESTAMPTZ as UTC), ENUM and UUID `utf8`, INTERVAL a struct (months, days, micros); LIST / ARRAY → `list`, STRUCT, MAP.
-- `append-arrow-table conn table arrow-table &key create via`: the appender for flat schemas; nested schemas (`:auto`, or `:via :parquet`) go through a Parquet file written by arrow-protocol and read with `read_parquet`. `duckdb-type-sql` maps an Arrow type to the DuckDB column type.
+- `query-arrow conn sql &optional params &key storage` / `result-to-arrow`: one record batch per data chunk. DECIMAL keeps precision and scale, HUGEINT is `decimal(38, 0)`, DATE `date32`, TIME `time64 µs`, TIMESTAMP* `timestamp` in its unit (TIMESTAMPTZ as UTC), ENUM and UUID `utf8`, INTERVAL a struct (months, days, micros); LIST / ARRAY → `list`, STRUCT, MAP.
+- **Arrow C Data Interface** ([arrow-protocol/c-data](https://github.com/egao1980/arrow-protocol)): each chunk goes through `duckdb_data_chunk_to_arrow` and is imported without a copy in Lisp. DuckDB's own conversion copies the chunk once (its `ArrowAppender` writes Arrow buffers it owns), so the cost is *one copy inside DuckDB, zero in Lisp*; the data chunk is destroyed right after. Integers, floats, DATE, TIME, TIMESTAMP*, BOOLEAN, VARCHAR and BLOB take this path; boxed types (DECIMAL, HUGEINT, UUID, ENUM, INTERVAL, nested) are decoded as before.
+  - `storage :lisp` (default): columns copied once more into Lisp vectors, nothing to release.
+  - `storage :foreign`, `with-query-arrow ((tb conn sql &optional params) …)`: zero-copy columns over DuckDB's buffers (`buffer-kind` `:foreign`); DuckDB's release runs once per chunk when the table is released (`arrow-protocol:release-arrow`, or the scope exit).
+  - Streaming: `do-arrow-batches ((batch conn sql &optional params) …)`, `map-result-batches fn result &key storage release` — one zero-copy batch per chunk, released after the body.
+  - `*c-data*` NIL restores the 2.0.1.2 path (a memcpy straight from the vectors).
+- `append-arrow-table conn table arrow-table &key create via`: `:auto` (default) exports each batch over the C Data Interface (`duckdb_schema_from_arrow`, `duckdb_data_chunk_from_arrow`, `duckdb_append_data_chunk`, one vector-size slice at a time): foreign / static buffers are shared, Lisp vectors are copied once per batch into aligned foreign memory, DuckDB references fixed-width buffers in place and its appender copies into the table. If DuckDB refuses the schema or the first rows it falls back to the row appender (flat) or a Parquet file (`read_parquet`, nested). `:via :c-data | :appender | :parquet` forces one. `duckdb-type-sql` maps an Arrow type to the DuckDB column type.
 - Through sql-protocol: `(stack-duckdb-arrow:query-arrow (sql-protocol:raw-connection c) sql)`.
-- Values are copied; zero-copy (Arrow C Data Interface) is [arrow-protocol#8](https://github.com/egao1980/arrow-protocol/issues/8).
+
+1M rows (BIGINT, DOUBLE with 10% NULL, VARCHAR), SBCL 2.6.9 arm64, time / bytes consed:
+
+| | 2.0.1.2 | C Data |
+|--|--|--|
+| `query-arrow` (Lisp storage) | 0.029 s / 79 MB | 0.013 s / 32 MB |
+| `query-arrow :storage :foreign` / `do-arrow-batches` | — | 0.009 s / 1 MB |
+| `append-arrow-table` | 0.43 s / 141 MB (appender) | 0.030 s / 5 MB (Lisp table), 0.027 s / 2 MB (foreign table) |
 
 ## Values
 
@@ -62,8 +74,8 @@ sql-protocol driver is `sql-backend-duckdb` (separate repo).
 | ENUM | string |
 
 Other types signal `duckdb-unsupported-type` with a `use-value` restart.
-Columns are boxed simple-vectors; zero-copy Arrow is
-[arrow-protocol#8](https://github.com/egao1980/arrow-protocol/issues/8).
+Columns are boxed simple-vectors; for typed or zero-copy columns use
+`cl-stack-duckdb/arrow` (above).
 
 ## Natives
 

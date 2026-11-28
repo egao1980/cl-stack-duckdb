@@ -117,6 +117,27 @@
   (app :pointer) (v :pointer) (len idx))
 (defduckdb ("duckdb_append_blob" %append-blob) :int (app :pointer) (data :pointer) (len idx))
 
+;;; Arrow C Data Interface (stable since C API 1.5.6). Arrow structs are
+;;; plain pointers here; arrow-protocol/c-data defines their layout.
+(defduckdb ("duckdb_result_get_arrow_options" %result-arrow-options) :pointer (result :pointer))
+(defduckdb ("duckdb_connection_get_arrow_options" %connection-arrow-options) :void
+  (conn :pointer) (out :pointer))
+(defduckdb ("duckdb_destroy_arrow_options" %destroy-arrow-options) :void (options-ptr :pointer))
+(defduckdb ("duckdb_to_arrow_schema" %to-arrow-schema) :pointer
+  (options :pointer) (types :pointer) (names :pointer) (count idx) (out-schema :pointer))
+(defduckdb ("duckdb_data_chunk_to_arrow" %chunk-to-arrow) :pointer
+  (options :pointer) (chunk :pointer) (out-array :pointer))
+(defduckdb ("duckdb_schema_from_arrow" %schema-from-arrow) :pointer
+  (conn :pointer) (schema :pointer) (out-converted :pointer))
+(defduckdb ("duckdb_data_chunk_from_arrow" %chunk-from-arrow) :pointer
+  (conn :pointer) (array :pointer) (converted :pointer) (out-chunk :pointer))
+(defduckdb ("duckdb_destroy_arrow_converted_schema" %destroy-converted-schema) :void
+  (converted-ptr :pointer))
+(defduckdb ("duckdb_append_data_chunk" %append-data-chunk) :int (app :pointer) (chunk :pointer))
+(defduckdb ("duckdb_error_data_has_error" %error-data-has-error) :bool (error-data :pointer))
+(defduckdb ("duckdb_error_data_message" %error-data-message) :string (error-data :pointer))
+(defduckdb ("duckdb_destroy_error_data" %destroy-error-data) :void (error-data-ptr :pointer))
+
 ;;; shim (by-value duckdb_result)
 (defduckdb ("cl_stack_duckdb_shim_abi" %shim-abi) :int)
 (defduckdb ("cl_stack_duckdb_shim_result_size" %shim-result-size) :size)
