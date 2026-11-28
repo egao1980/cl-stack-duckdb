@@ -1,0 +1,4 @@
+/build/
+/lib/
+*.fasl
+cl-repo.lock

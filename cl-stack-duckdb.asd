@@ -1,0 +1,33 @@
+(defsystem "cl-stack-duckdb"
+  :version "2.0.1.0"
+  :description "DuckDB native overlays + thin CFFI over the stable DuckDB C API"
+  :author "egao1980"
+  :license "MIT"
+  :defsystem-depends-on ("asdf-native")
+  :depends-on ("uiop" "cffi")
+  :serial t
+  :pathname "src"
+  :components ((:file "package")
+               ;; $CL_STACK_DUCKDB_NATIVE, native/ (overlay), lib/<os>-<arch>/ (checkout).
+               (:native-library "duckdb" :env "CL_STACK_DUCKDB_NATIVE")
+               (:native-library "cl_stack_duckdb_shim" :env "CL_STACK_DUCKDB_NATIVE")
+               (:file "conditions")
+               (:file "ffi")
+               (:file "decode")
+               (:file "api")
+               (:file "appender"))
+  :in-order-to ((test-op (test-op "cl-stack-duckdb/tests")))
+  ;; Overlays: lib/<os>-<arch>/ per platform, from the :native-library components.
+  :properties (:cl-repo (:provides ("cl-stack-duckdb"))))
+
+(defsystem "cl-stack-duckdb/tests"
+  :depends-on ("cl-stack-duckdb" "rove")
+  :pathname "tests"
+  :serial t
+  :components ((:file "package")
+               (:file "api-test")
+               (:file "types-test")
+               (:file "appender-test"))
+  :perform (test-op (o c)
+             (unless (symbol-call :rove :run c)
+               (error "tests failed for ~A" (component-name c)))))
