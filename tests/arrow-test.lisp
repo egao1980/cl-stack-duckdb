@@ -318,3 +318,19 @@
   (ok (equal "DECIMAL(38, 10)" (stack-duckdb-arrow:duckdb-type-sql '(:decimal 38 10))))
   (ok (equal "HUGEINT" (stack-duckdb-arrow:duckdb-type-sql '(:decimal 39 0))))
   (ok (signals (stack-duckdb-arrow:duckdb-type-sql '(:decimal 40 3)) 'ddb:duckdb-unsupported-type)))
+
+(deftest append-arrow-table-keeps-nanoseconds
+  "time64[ns] and timestamp[ns, tz] columns get TIME_NS / TIMESTAMPTZ_NS, not
+   the microsecond types that dropped the nanoseconds."
+  (ok (equal "TIME_NS" (stack-duckdb-arrow:duckdb-type-sql '(:time64 :ns))))
+  (ok (equal "TIMESTAMPTZ_NS" (stack-duckdb-arrow:duckdb-type-sql '(:timestamp :ns "UTC"))))
+  (ok (equal "TIMESTAMPTZ" (stack-duckdb-arrow:duckdb-type-sql '(:timestamp :us "UTC"))))
+  (with-conn (c)
+    (let ((tb (arrow-protocol:make-table
+               (arrow-protocol:make-arrow-schema '(("t" (:time64 :ns)) ("ts" (:timestamp :ns "UTC"))))
+               :columns (list (arrow-protocol:make-arrow-array '(:time64 :ns) '(5 :null 1))
+                              (arrow-protocol:make-arrow-array '(:timestamp :ns "UTC") '(2 :null 1))))))
+      (ok (= 3 (stack-duckdb-arrow:append-arrow-table c "ns" tb :create t :via :c-data)))
+      (let ((back (stack-duckdb-arrow:query-arrow c "SELECT * FROM ns")))
+        (ok (equal '(5 :null 1) (col back "t")))
+        (ok (equal '(2 :null 1) (col back "ts")))))))

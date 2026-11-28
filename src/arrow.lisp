@@ -366,8 +366,8 @@
                       (t (error 'ddb:duckdb-unsupported-type
                                 :type-name (format nil "DECIMAL(~d, ~d)" (first args) (second args))))))
       ((:date32 :date64) "DATE")
-      ((:time32 :time64) "TIME")
-      (:timestamp (cond ((second args) "TIMESTAMPTZ")
+      ((:time32 :time64) (if (eq (first args) :ns) "TIME_NS" "TIME"))
+      (:timestamp (cond ((second args) (if (eq (first args) :ns) "TIMESTAMPTZ_NS" "TIMESTAMPTZ"))
                         (t (ecase (first args) (:s "TIMESTAMP_S") (:ms "TIMESTAMP_MS")
                              (:us "TIMESTAMP") (:ns "TIMESTAMP_NS")))))
       (:duration "INTERVAL")
