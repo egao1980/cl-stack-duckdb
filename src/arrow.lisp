@@ -4,7 +4,11 @@
   (:local-nicknames (#:ddb #:cl-stack-duckdb) (#:arrow #:arrow-protocol)
                     (#:buf #:buffer-protocol))
   (:export #:query-arrow
+           #:with-query-arrow
            #:result-to-arrow
+           #:map-result-batches
+           #:do-arrow-batches
+           #:*c-data*
            #:arrow-type-of
            #:duckdb-type-sql
            #:append-arrow-table))
@@ -19,14 +23,16 @@
 ;;;   storage (one memcpy, plus the validity mask), VARCHAR / BLOB bytes go
 ;;;   into the utf8 / binary buffer without Lisp strings, BOOLEAN is packed
 ;;;   from DuckDB's byte per value. Everything else (DECIMAL, HUGEINT, UUID,
-;;;   ENUM, INTERVAL, nested) decodes through Lisp values. Zero-copy import
-;;;   (Arrow C Data Interface) is egao1980/arrow-protocol#8 phase 2.
+;;;   ENUM, INTERVAL, nested) decodes through Lisp values. This is the
+;;;   path for columns the Arrow C Data Interface (below) does not take,
+;;;   and for every column with *C-DATA* NIL.
 ;;; - Temporal columns carry epoch units, as arrow-protocol expects:
 ;;;   DATE → date32 days, TIME → time64 µs, TIMESTAMP* → timestamp in its unit
 ;;;   (TIMESTAMPTZ as UTC). HUGEINT / UHUGEINT → decimal(38, 0), like DuckDB's
 ;;;   own Arrow export; ENUM and UUID → utf8; INTERVAL → struct
 ;;;   (months int32, days int32, micros int64).
-;;; - Arrow → DuckDB: the appender for flat schemas; nested schemas (list,
+;;; - Arrow → DuckDB: the Arrow C Data Interface; when DuckDB refuses a
+;;;   schema, the appender for flat schemas and nested schemas (list,
 ;;;   struct, map) through a Parquet file written by arrow-protocol and
 ;;;   loaded with read_parquet.
 
@@ -162,26 +168,179 @@
       (let ((ddb:*temporal-format* :raw))
         (%boxed-column chunk c arrow-type))))
 
-(defun result-to-arrow (result)
-  "Read every remaining chunk of RESULT (a cl-stack-duckdb RESULT) into an arrow-table."
-  (let* ((names (ddb:result-column-names result))
-         (types (loop for i below (ddb:result-column-count result)
-                      collect (ddb::with-logical-type
-                                  (ty (ddb::%column-logical-type (ddb::%result result) i))
-                                (arrow-type-of ty))))
-         (schema (arrow:make-arrow-schema
-                  (mapcar (lambda (n ty) (arrow:make-arrow-field :name n :type ty)) names types)))
-         (batches '()))
-    (ddb:do-chunks (chunk result)
-      (push (arrow:make-record-batch
-             schema (loop for c from 0 for ty in types collect (%chunk-column chunk c ty)))
-            batches))
-    (arrow:make-table schema :batches (nreverse batches))))
+;;; Arrow C Data Interface path (DuckDB C API 1.5.6). Each data chunk is
+;;; converted by duckdb_data_chunk_to_arrow — DuckDB's ArrowAppender copies
+;;; the chunk into Arrow buffers it owns (one copy, inside DuckDB) — and the
+;;; result is imported with no copy in Lisp: fixed-width, BOOLEAN, VARCHAR
+;;; and BLOB columns become arrow-arrays over DuckDB's buffers, freed by
+;;; DuckDB's release once every column of the chunk is released. The data
+;;; chunk itself is destroyed right after the conversion. Columns whose
+;;; arrow-protocol storage is boxed (DECIMAL, HUGEINT, UUID, ENUM, INTERVAL,
+;;; nested), or whose Arrow layout differs from what arrow-protocol stores
+;;; (string views, large offsets under non-default DuckDB settings), take
+;;; the copying path above.
 
-(defun query-arrow (conn sql &optional params)
-  "Run SQL on CONN (a cl-stack-duckdb connection) and return an arrow-table."
+(defvar *c-data* t
+  "True: import fixed-width, BOOLEAN, VARCHAR and BLOB columns through the
+   Arrow C Data Interface. NIL: copy every column from the vectors (2.0.1.2).")
+
+(defun %check-error-data (err what)
+  "Signal DUCKDB-ERROR for a duckdb_error_data ERR holding an error; free it."
+  (unless (cffi:null-pointer-p err)
+    (let ((message (when (ddb::%error-data-has-error err) (ddb::%error-data-message err))))
+      (cffi:with-foreign-object (box :pointer)
+        (setf (cffi:mem-ref box :pointer) err)
+        (ddb::%destroy-error-data box))
+      (when message
+        (error 'ddb:duckdb-error :message (format nil "~a: ~a" what message))))))
+
+(defun %error-message (err)
+  "The message of duckdb_error_data ERR (freed), or NIL when it holds none."
+  (handler-case (progn (%check-error-data err "") nil)
+    (ddb:duckdb-error (c) (ddb:duckdb-error-message c))))
+
+(defstruct (c-plan (:constructor %make-c-plan (options schema select)))
+  options schema select)
+
+(defun %typed-type-p (type)
+  "TYPE has unboxed arrow-protocol storage (fixed-width, bool, utf8, binary)."
+  (member (arrow:type-head (arrow:normalize-arrow-type type))
+          '(:int8 :int16 :int32 :int64 :uint8 :uint16 :uint32 :uint64 :float32 :float64
+            :date32 :date64 :time32 :time64 :timestamp :duration :bool :utf8 :binary)))
+
+(defun %same-layout-p (format type)
+  "DuckDB's Arrow FORMAT stores TYPE's values as arrow-protocol does
+   (timestamps: the time zone is only a label)."
+  (let ((ours (stack-arrow-c:type-to-format type)))
+    (or (string= format ours)
+        (and (eq (arrow:type-head type) :timestamp)
+             (>= (length format) 4) (>= (length ours) 4)
+             (string= format ours :end1 4 :end2 4)))))
+
+(defun %c-plan (result schema)
+  "The C Data plan for RESULT whose arrow-protocol schema is SCHEMA, or NIL
+   when no column takes that path."
+  (when *c-data*
+    (let* ((p (ddb::%result result))
+           (n (ddb:result-column-count result))
+           (fields (arrow:arrow-schema-fields schema))
+           (options (ddb::%result-arrow-options p))
+           (keep nil))
+      (unwind-protect
+           (cffi:with-foreign-objects ((types :pointer (max n 1)) (names :pointer (max n 1))
+                                       (s '(:struct stack-arrow-c:c-arrow-schema)))
+             (dotimes (i n)
+               (setf (cffi:mem-aref types :pointer i) (ddb::%column-logical-type p i)
+                     (cffi:mem-aref names :pointer i) (ddb::%column-name p i)))
+             (let ((message (unwind-protect (%error-message (ddb::%to-arrow-schema options types names n s))
+                              (dotimes (i n)
+                                (cffi:with-foreign-object (box :pointer)
+                                  (setf (cffi:mem-ref box :pointer) (cffi:mem-aref types :pointer i))
+                                  (ddb::%destroy-logical-type box))))))
+               (unless message
+                 (let ((select (unwind-protect
+                                    (let ((cf (stack-arrow-c:parse-c-schema s)))
+                                      (loop for child in (stack-arrow-c:c-field-children cf)
+                                            for f in fields
+                                            for type = (arrow:arrow-field-type f)
+                                            collect (and (%typed-type-p type)
+                                                         (member (stack-arrow-c:c-field-layout child)
+                                                                 '(:fixed :bool :varlen))
+                                                         (%same-layout-p
+                                                          (stack-arrow-c:type-to-format
+                                                           (stack-arrow-c:c-field-type child))
+                                                          type)
+                                                         (null (stack-arrow-c:c-field-dictionary child))
+                                                         (member (stack-arrow-c:c-field-layout child)
+                                                                 '(:fixed :bool :varlen)))))
+                                 (stack-arrow-c:release-c-struct s 'stack-arrow-c:c-arrow-schema))))
+                   (when (some #'identity select)
+                     (setf keep t)
+                     (%make-c-plan options (stack-arrow-c:parse-c-schema schema) select))))))
+        (unless keep
+          (cffi:with-foreign-object (box :pointer)
+            (setf (cffi:mem-ref box :pointer) options)
+            (ddb::%destroy-arrow-options box)))))))
+
+(defun %destroy-plan (plan)
+  (when plan
+    (cffi:with-foreign-object (box :pointer)
+      (setf (cffi:mem-ref box :pointer) (c-plan-options plan))
+      (ddb::%destroy-arrow-options box))))
+
+(defun %c-columns (chunk plan)
+  "CHUNK's selected columns imported over the C Data Interface (NIL for the rest)."
+  (cffi:with-foreign-object (a '(:struct stack-arrow-c:c-arrow-array))
+    (%check-error-data (ddb::%chunk-to-arrow (c-plan-options plan)
+                                             (ddb::%live chunk (ddb::%handle chunk) "chunk") a)
+                       "duckdb_data_chunk_to_arrow")
+    (stack-arrow-c:import-arrow-columns a (c-plan-schema plan) :select (c-plan-select plan))))
+
+(defun %chunk-batch (chunk schema plan storage)
+  (let ((imported (if plan (%c-columns chunk plan) '())))
+    (arrow:make-record-batch
+     schema
+     (loop for f in (arrow:arrow-schema-fields schema)
+           for c from 0
+           for col = (nth c imported)
+           collect (cond ((null col) (%chunk-column chunk c (arrow:arrow-field-type f)))
+                         ((eq storage :foreign) col)
+                         (t (prog1 (arrow:copy-arrow-array col) (arrow:release-arrow col))))))))
+
+(defun %result-schema (result)
+  (arrow:make-arrow-schema
+   (loop for n in (ddb:result-column-names result)
+         for i from 0
+         collect (arrow:make-arrow-field
+                  :name n :type (ddb::with-logical-type
+                                    (ty (ddb::%column-logical-type (ddb::%result result) i))
+                                  (arrow-type-of ty))))))
+
+(defun map-result-batches (function result &key (storage :foreign) (release t))
+  "Call FUNCTION with one arrow-record-batch per remaining chunk of RESULT.
+   STORAGE :FOREIGN (default): C Data columns share DuckDB's Arrow buffers
+   (zero-copy in Lisp); with RELEASE (default) each batch is released when
+   FUNCTION returns, so keep nothing from it (copy with ARROW:COPY-ARROW).
+   STORAGE :LISP: Lisp vectors, nothing to release. Returns the schema."
+  (let* ((schema (%result-schema result))
+         (plan (%c-plan result schema)))
+    (unwind-protect
+         (ddb:do-chunks (chunk result)
+           (let ((batch (%chunk-batch chunk schema plan storage)))
+             (if (and release (eq storage :foreign))
+                 (arrow:with-arrow-storage (b batch) (funcall function b))
+                 (funcall function batch))))
+      (%destroy-plan plan))
+    schema))
+
+(defmacro do-arrow-batches ((batch conn sql &optional params) &body body)
+  "Run SQL on CONN and BODY once per result chunk, BATCH bound to a
+   zero-copy arrow-record-batch released after BODY."
+  (let ((r (gensym "RESULT")))
+    `(ddb:with-result (,r (ddb:execute ,conn ,sql ,params))
+       (map-result-batches (lambda (,batch) ,@body) ,r))))
+
+(defun result-to-arrow (result &key (storage :lisp))
+  "Read every remaining chunk of RESULT (a cl-stack-duckdb RESULT) into an
+   arrow-table, one record batch per chunk. STORAGE :LISP (default): Lisp
+   storage. :FOREIGN: zero-copy columns over DuckDB's Arrow buffers;
+   release the table with ARROW:RELEASE-ARROW (WITH-QUERY-ARROW does)."
+  (let ((batches '()))
+    (let ((schema (map-result-batches (lambda (b) (push b batches)) result
+                                      :storage storage :release nil)))
+      (arrow:make-table schema :batches (nreverse batches)))))
+
+(defun query-arrow (conn sql &optional params &key (storage :lisp))
+  "Run SQL on CONN (a cl-stack-duckdb connection) and return an arrow-table
+   (STORAGE as for RESULT-TO-ARROW)."
   (ddb:with-result (r (ddb:execute conn sql params))
-    (result-to-arrow r)))
+    (result-to-arrow r :storage storage)))
+
+(defmacro with-query-arrow ((var conn sql &optional params) &body body)
+  "Bind VAR to the zero-copy arrow-table of SQL on CONN for BODY; release it
+   (and DuckDB's Arrow buffers) when BODY exits."
+  `(arrow:with-arrow-storage (,var (query-arrow ,conn ,sql ,params :storage :foreign))
+     ,@body))
 
 ;;; Arrow → DuckDB
 
@@ -240,24 +399,107 @@
                              (ecase (second type) (:s (* v 1000000)) (:ms (* v 1000)) (:us v) (:ns (floor v 1000)))))
           (t v)))))
 
+;;; Arrow → DuckDB over the C Data Interface: export each batch (zero-copy
+;;; for foreign / static buffers; Lisp vectors are copied once per batch into
+;;; aligned foreign memory and every vector-size slice shares that copy),
+;;; duckdb_data_chunk_from_arrow (DuckDB takes the ArrowArray over and
+;;; references fixed-width buffers in place), duckdb_append_data_chunk
+;;; (DuckDB copies into the table). DuckDB releases each slice when its chunk
+;;; is destroyed.
+
+(defun %exportable-batch (batch)
+  "BATCH with each Lisp-stored typed column copied once into aligned foreign
+   memory (boxed and foreign columns as they are), and the columns copied."
+  (let ((copies '()))
+    (values (arrow:make-record-batch
+             (arrow:arrow-record-batch-schema batch)
+             (mapcar (lambda (col)
+                       (if (and (arrow:arrow-array-typed-p col) (not (arrow:arrow-array-foreign-p col)))
+                           (let ((copy (arrow:copy-arrow-array col :storage :foreign)))
+                             (push copy copies)
+                             copy)
+                           col))
+                     (arrow:arrow-record-batch-columns batch)))
+            copies)))
+
+(defun %append-slice (conn converted appender batch start n)
+  "Append BATCH's rows [START, START + N); NIL and DuckDB's message when it refused them."
+  (cffi:with-foreign-objects ((a '(:struct stack-arrow-c:c-arrow-array)) (out :pointer))
+    (stack-arrow-c:export-record-batch batch a :start start :length n)
+    (let ((message (%error-message (ddb::%chunk-from-arrow (ddb::%handle conn) a converted out))))
+      ;; Refused before DuckDB took the array over: it is still ours.
+      (stack-arrow-c:release-c-struct a 'stack-arrow-c:c-arrow-array)
+      (if message
+          (values nil message)
+          (let ((chunk (cffi:mem-ref out :pointer)))
+            (unwind-protect
+                 (if (= ddb::+success+ (ddb::%append-data-chunk (ddb::%handle appender) chunk))
+                     t
+                     (values nil (or (ddb::%appender-error (ddb::%handle appender))
+                                     "duckdb_append_data_chunk failed")))
+              (cffi:with-foreign-object (box :pointer)
+                (setf (cffi:mem-ref box :pointer) chunk)
+                (ddb::%destroy-chunk box))))))))
+
+(defun %append-c-data (conn table-name table)
+  "Append TABLE over the C Data Interface. NIL (nothing appended) when
+   DuckDB refuses its schema or its first chunk; signals DUCKDB-APPENDER-ERROR
+   when a later chunk fails."
+  (let ((schema (arrow:arrow-table-schema table))
+        (h (ddb::%live conn (ddb::%handle conn) "connection")))
+    (cffi:with-foreign-objects ((s '(:struct stack-arrow-c:c-arrow-schema)) (conv :pointer))
+      (stack-arrow-c:export-arrow-schema schema s)
+      (let ((message (unwind-protect (%error-message (ddb::%schema-from-arrow h s conv))
+                       (stack-arrow-c:release-c-struct s 'stack-arrow-c:c-arrow-schema))))
+        (when message
+          (return-from %append-c-data nil)))
+      (unwind-protect
+           (let ((size (ddb::%vector-size))
+                 (appended 0))
+             (block append
+               (ddb:with-appender (app conn table-name)
+                 (dolist (batch (arrow:arrow-table-batches table))
+                   (multiple-value-bind (exportable copies) (%exportable-batch batch)
+                     (unwind-protect
+                          (loop with n = (arrow:arrow-record-batch-length batch)
+                                for start from 0 below n by size
+                                for len = (min size (- n start))
+                                do (multiple-value-bind (ok message)
+                                       (%append-slice conn (cffi:mem-ref conv :pointer) app exportable start len)
+                                     (cond (ok (incf appended len))
+                                           ((zerop appended) (return-from append nil))
+                                           (t (error 'ddb:duckdb-appender-error
+                                                     :message (format nil "appending Arrow rows to ~a: ~a"
+                                                                      table-name message))))))
+                       (arrow:release-arrow copies)))))
+               t))
+        (ddb::%destroy-converted-schema conv)))))
+
 (defun append-arrow-table (conn table-name table &key create (via :auto))
   "Load arrow-table TABLE into DuckDB table TABLE-NAME on CONN.
-   CREATE makes the table from TABLE's schema first. VIA is :APPENDER (flat
-   schemas), :PARQUET (any schema: arrow-protocol writes a Parquet file,
-   DuckDB reads it) or :AUTO (Parquet when a column is nested). Returns the
-   row count."
+   CREATE makes the table from TABLE's schema first. VIA is :C-DATA (the
+   Arrow C Data Interface: no per-value work, zero-copy for foreign / static
+   buffers), :APPENDER (row by row, flat schemas), :PARQUET (any schema:
+   arrow-protocol writes a Parquet file, DuckDB reads it) or :AUTO (C Data,
+   else the appender, or Parquet when a column is nested, if DuckDB refuses
+   the schema or the first rows). Returns the row count."
   (let* ((schema (arrow:arrow-table-schema table))
          (fields (arrow:arrow-schema-fields schema))
-         (via (if (eq via :auto)
-                  (if (some (lambda (f) (%nested-p (arrow:arrow-field-type f))) fields) :parquet :appender)
-                  via)))
+         (fallback (if (some (lambda (f) (%nested-p (arrow:arrow-field-type f))) fields)
+                       :parquet :appender)))
     (when create
       (ddb:destroy-result
        (ddb:query conn (format nil "CREATE TABLE ~a (~{~a~^, ~})" (%quote table-name)
                                (mapcar (lambda (f) (format nil "~a ~a" (%quote (arrow:arrow-field-name f))
                                                            (duckdb-type-sql (arrow:arrow-field-type f))))
                                        fields)))))
+    (when (eq via :auto)
+      (setf via (if (%append-c-data conn table-name table) :done fallback)))
+    (when (and (eq via :c-data) (not (%append-c-data conn table-name table)))
+      (error 'ddb:duckdb-appender-error
+             :message (format nil "DuckDB refused the Arrow schema or rows for ~a" table-name)))
     (ecase via
+      ((:done :c-data))
       (:appender
        (ddb:with-appender (a conn table-name)
          (dolist (batch (arrow:arrow-table-batches table))
