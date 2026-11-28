@@ -121,3 +121,30 @@
                  (ok (equal '("r0" "r2999") (let ((s (col tb "s"))) (list (first s) (car (last s))))) codec)
                  (ok (equal '(t nil) (subseq (col tb "even") 0 2)) codec)))
           (uiop:delete-file-if-exists path))))))
+
+(deftest arrow-typed-storage-from-vector-memory
+  "Fixed-width, bool and string columns are copied from DuckDB's vector
+   memory into typed Arrow storage; the boxed decode gives the same values."
+  (with-conn (c)
+    (let* ((sql "SELECT i::INTEGER AS i, i::BIGINT * 1000000000000 AS big, (i % 256)::UTINYINT AS u8,
+                        (i / 4)::DOUBLE AS d, (i / 2)::FLOAT AS f, i % 3 = 0 AS b,
+                        CASE WHEN i % 5 = 0 THEN NULL ELSE 'value-' || i || '-long-enough-for-a-pointer' END AS s,
+                        CASE WHEN i % 7 = 0 THEN NULL ELSE 'v' || i END AS short,
+                        CASE WHEN i % 2 = 0 THEN NULL ELSE DATE '2024-01-01' + i::INTEGER END AS dt,
+                        TIMESTAMP '2024-01-01' + INTERVAL (i) SECOND AS ts,
+                        ('\\x' || lpad(to_hex(i % 256), 2, '0'))::BLOB AS bl
+                 FROM range(3000) t(i)")
+           (typed (stack-duckdb-arrow:query-arrow c sql))
+           (boxed (let ((stack-duckdb-arrow::*typed-copy* nil))
+                    (stack-duckdb-arrow:query-arrow c sql))))
+      (dolist (name '("i" "big" "u8" "d" "f" "b" "s" "short" "dt" "ts" "bl"))
+        (ok (equalp (col typed name) (col boxed name)) name))
+      (let ((first-batch (first (arrow-protocol:arrow-table-batches typed))))
+        (dolist (col (arrow-protocol:arrow-record-batch-columns first-batch))
+          (ok (arrow-protocol:arrow-array-typed-p col)
+              (format nil "~S typed" (arrow-protocol:arrow-array-type col)))))
+      (let ((s (arrow-protocol:table-column typed "s")))
+        (ok (= 600 (arrow-protocol:arrow-array-null-count s)))
+        (ok (equal "value-1-long-enough-for-a-pointer" (arrow-protocol:array-ref s 1))))
+      (ok (= 1500 (arrow-protocol:arrow-array-null-count (arrow-protocol:table-column typed "dt"))))
+      (ok (arrow-protocol:arrow-array-typed-p (arrow-protocol:table-column typed "d"))))))
