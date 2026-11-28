@@ -1,5 +1,5 @@
 (defsystem "cl-stack-duckdb"
-  :version "2.0.1.3"
+  :version "2.0.1.4"
   :description "DuckDB native overlays + thin CFFI over the stable DuckDB C API"
   :author "egao1980"
   :license "MIT"
@@ -22,7 +22,7 @@
 
 (defsystem "cl-stack-duckdb/arrow"
   :description "cl-stack-duckdb results as arrow-protocol tables, and arrow tables into DuckDB"
-  :depends-on ("cl-stack-duckdb" (:version "arrow-protocol" "0.3.0") "arrow-protocol/c-data"
+  :depends-on ("cl-stack-duckdb" (:version "arrow-protocol" "0.4.2") "arrow-protocol/c-data"
                (:version "buffer-protocol" "0.2.0"))
   :pathname "src"
   :components ((:file "arrow")))

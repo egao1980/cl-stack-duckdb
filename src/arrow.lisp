@@ -155,9 +155,11 @@
                                          :validity validity :null-count nulls)))))))
 
 (defun %boxed-column (chunk c arrow-type)
-  (arrow:make-arrow-array
-   arrow-type (map 'vector (lambda (v) (%arrow-value arrow-type v))
-                   (ddb:chunk-column-values chunk c))))
+  ;; DuckDB's values as they are: HUGEINT is decimal(38, 0) but has up to 39 digits
+  (let ((arrow:*check-decimal-precision* nil))
+    (arrow:make-arrow-array
+     arrow-type (map 'vector (lambda (v) (%arrow-value arrow-type v))
+                     (ddb:chunk-column-values chunk c)))))
 
 (defun %chunk-column (chunk c arrow-type)
   "Column C of CHUNK as an ARROW-ARRAY of ARROW-TYPE."
@@ -174,9 +176,10 @@
 ;;; result is imported with no copy in Lisp: fixed-width, BOOLEAN, VARCHAR
 ;;; and BLOB columns become arrow-arrays over DuckDB's buffers, freed by
 ;;; DuckDB's release once every column of the chunk is released. The data
-;;; chunk itself is destroyed right after the conversion. Columns whose
-;;; arrow-protocol storage is boxed (DECIMAL, HUGEINT, UUID, ENUM, INTERVAL,
-;;; nested), or whose Arrow layout differs from what arrow-protocol stores
+;;; chunk itself is destroyed right after the conversion. DECIMAL and
+;;; HUGEINT (decimal128 in DuckDB's export) are read from that buffer into
+;;; their values (exact rationals, arrow-protocol 0.4.0). Other columns whose
+;;; arrow-protocol storage is boxed (UUID, ENUM, INTERVAL, nested), or whose Arrow layout differs from what arrow-protocol stores
 ;;; (string views, large offsets under non-default DuckDB settings), take
 ;;; the copying path above.
 
@@ -217,6 +220,17 @@
              (>= (length format) 4) (>= (length ours) 4)
              (string= format ours :end1 4 :end2 4)))))
 
+(defun %c-data-column-p (child type)
+  "DuckDB's exported column CHILD (a c-field) imports as arrow-protocol TYPE:
+   typed storage over DuckDB's buffers, or decimals (decimal128 in DuckDB's
+   export, decoded to their values)."
+  (let ((layout (stack-arrow-c:c-field-layout child)))
+    (and (null (stack-arrow-c:c-field-dictionary child))
+         (if (eq (arrow:type-head type) :decimal)
+             (eq layout :decimal)
+             (and (%typed-type-p type) (member layout '(:fixed :bool :varlen))))
+         (%same-layout-p (stack-arrow-c:type-to-format (stack-arrow-c:c-field-type child)) type))))
+
 (defun %c-plan (result schema)
   "The C Data plan for RESULT whose arrow-protocol schema is SCHEMA, or NIL
    when no column takes that path."
@@ -243,16 +257,7 @@
                                       (loop for child in (stack-arrow-c:c-field-children cf)
                                             for f in fields
                                             for type = (arrow:arrow-field-type f)
-                                            collect (and (%typed-type-p type)
-                                                         (member (stack-arrow-c:c-field-layout child)
-                                                                 '(:fixed :bool :varlen))
-                                                         (%same-layout-p
-                                                          (stack-arrow-c:type-to-format
-                                                           (stack-arrow-c:c-field-type child))
-                                                          type)
-                                                         (null (stack-arrow-c:c-field-dictionary child))
-                                                         (member (stack-arrow-c:c-field-layout child)
-                                                                 '(:fixed :bool :varlen)))))
+                                            collect (%c-data-column-p child type)))
                                  (stack-arrow-c:release-c-struct s 'stack-arrow-c:c-arrow-schema))))
                    (when (some #'identity select)
                      (setf keep t)
@@ -355,7 +360,11 @@
       (:uint8 "UTINYINT") (:uint16 "USMALLINT") (:uint32 "UINTEGER") (:uint64 "UBIGINT")
       ((:float16 :float32) "FLOAT") (:float64 "DOUBLE")
       (:utf8 "VARCHAR") ((:binary :fixed-size-binary) "BLOB")
-      (:decimal (if (> (first args) 38) "HUGEINT" (format nil "DECIMAL(~d, ~d)" (first args) (second args))))
+      (:decimal (cond ((<= (first args) 38) (format nil "DECIMAL(~d, ~d)" (first args) (second args)))
+                      ;; DuckDB DECIMAL stops at 38 digits; wider integers fit HUGEINT
+                      ((zerop (second args)) "HUGEINT")
+                      (t (error 'ddb:duckdb-unsupported-type
+                                :type-name (format nil "DECIMAL(~d, ~d)" (first args) (second args))))))
       ((:date32 :date64) "DATE")
       ((:time32 :time64) "TIME")
       (:timestamp (cond ((second args) "TIMESTAMPTZ")
