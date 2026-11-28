@@ -10,100 +10,116 @@
 
 (cffi:defctype idx :uint64)
 
-(cffi:defcfun ("duckdb_library_version" %library-version) :string)
-(cffi:defcfun ("duckdb_free" %free) :void (ptr :pointer))
-(cffi:defcfun ("duckdb_vector_size" %vector-size) idx)
+;;; DuckDB computes with floats in the calling thread and in its worker
+;;; threads, which inherit the floating-point mode of the thread that opened
+;;; the database. SBCL (x86-64, Windows) runs Lisp with FP traps enabled, so
+;;; an inexact or NaN intermediate in DuckDB raised SIGFPE in a worker thread
+;;; and FLOATING-POINT-INVALID-OPERATION in the caller. Every entry point runs
+;;; with all traps masked.
+(defmacro defduckdb ((c-name lisp-name) return-type &body args)
+  "CFFI:DEFCFUN of C-NAME as LISP-NAME, called with every FP trap masked."
+  (let ((raw (intern (format nil "~a/RAW" (symbol-name lisp-name))))
+        (names (mapcar #'first args)))
+    `(progn
+       (cffi:defcfun (,c-name ,raw) ,return-type ,@args)
+       (declaim (inline ,lisp-name))
+       (defun ,lisp-name ,names
+         (float-features:with-float-traps-masked t (,raw ,@names))))))
+
+(defduckdb ("duckdb_library_version" %library-version) :string)
+(defduckdb ("duckdb_free" %free) :void (ptr :pointer))
+(defduckdb ("duckdb_vector_size" %vector-size) idx)
 
 ;;; config / database / connection
-(cffi:defcfun ("duckdb_create_config" %create-config) :int (out :pointer))
-(cffi:defcfun ("duckdb_set_config" %set-config) :int
+(defduckdb ("duckdb_create_config" %create-config) :int (out :pointer))
+(defduckdb ("duckdb_set_config" %set-config) :int
   (config :pointer) (name :string) (option :string))
-(cffi:defcfun ("duckdb_destroy_config" %destroy-config) :void (config :pointer))
-(cffi:defcfun ("duckdb_open_ext" %open-ext) :int
+(defduckdb ("duckdb_destroy_config" %destroy-config) :void (config :pointer))
+(defduckdb ("duckdb_open_ext" %open-ext) :int
   (path :string) (out-db :pointer) (config :pointer) (out-error :pointer))
-(cffi:defcfun ("duckdb_close" %close) :void (db :pointer))
-(cffi:defcfun ("duckdb_connect" %connect) :int (db :pointer) (out-conn :pointer))
-(cffi:defcfun ("duckdb_disconnect" %disconnect) :void (conn :pointer))
-(cffi:defcfun ("duckdb_interrupt" %interrupt) :void (conn :pointer))
+(defduckdb ("duckdb_close" %close) :void (db :pointer))
+(defduckdb ("duckdb_connect" %connect) :int (db :pointer) (out-conn :pointer))
+(defduckdb ("duckdb_disconnect" %disconnect) :void (conn :pointer))
+(defduckdb ("duckdb_interrupt" %interrupt) :void (conn :pointer))
 
 ;;; query / result
-(cffi:defcfun ("duckdb_query" %query) :int
+(defduckdb ("duckdb_query" %query) :int
   (conn :pointer) (sql :pointer) (out-result :pointer))
-(cffi:defcfun ("duckdb_destroy_result" %destroy-result) :void (result :pointer))
-(cffi:defcfun ("duckdb_result_error" %result-error) :string (result :pointer))
-(cffi:defcfun ("duckdb_result_error_type" %result-error-type) :int (result :pointer))
-(cffi:defcfun ("duckdb_column_count" %column-count) idx (result :pointer))
-(cffi:defcfun ("duckdb_column_name" %column-name) :pointer (result :pointer) (col idx))
-(cffi:defcfun ("duckdb_column_logical_type" %column-logical-type) :pointer
+(defduckdb ("duckdb_destroy_result" %destroy-result) :void (result :pointer))
+(defduckdb ("duckdb_result_error" %result-error) :string (result :pointer))
+(defduckdb ("duckdb_result_error_type" %result-error-type) :int (result :pointer))
+(defduckdb ("duckdb_column_count" %column-count) idx (result :pointer))
+(defduckdb ("duckdb_column_name" %column-name) :pointer (result :pointer) (col idx))
+(defduckdb ("duckdb_column_logical_type" %column-logical-type) :pointer
   (result :pointer) (col idx))
-(cffi:defcfun ("duckdb_rows_changed" %rows-changed) idx (result :pointer))
+(defduckdb ("duckdb_rows_changed" %rows-changed) idx (result :pointer))
 
 ;;; prepared statements
-(cffi:defcfun ("duckdb_prepare" %prepare) :int
+(defduckdb ("duckdb_prepare" %prepare) :int
   (conn :pointer) (sql :pointer) (out-stmt :pointer))
-(cffi:defcfun ("duckdb_prepare_error" %prepare-error) :string (stmt :pointer))
-(cffi:defcfun ("duckdb_destroy_prepare" %destroy-prepare) :void (stmt-ptr :pointer))
-(cffi:defcfun ("duckdb_nparams" %nparams) idx (stmt :pointer))
-(cffi:defcfun ("duckdb_clear_bindings" %clear-bindings) :int (stmt :pointer))
-(cffi:defcfun ("duckdb_bind_null" %bind-null) :int (stmt :pointer) (i idx))
-(cffi:defcfun ("duckdb_bind_boolean" %bind-boolean) :int (stmt :pointer) (i idx) (v :bool))
-(cffi:defcfun ("duckdb_bind_int64" %bind-int64) :int (stmt :pointer) (i idx) (v :int64))
-(cffi:defcfun ("duckdb_bind_double" %bind-double) :int (stmt :pointer) (i idx) (v :double))
-(cffi:defcfun ("duckdb_bind_varchar_length" %bind-varchar-length) :int
+(defduckdb ("duckdb_prepare_error" %prepare-error) :string (stmt :pointer))
+(defduckdb ("duckdb_destroy_prepare" %destroy-prepare) :void (stmt-ptr :pointer))
+(defduckdb ("duckdb_nparams" %nparams) idx (stmt :pointer))
+(defduckdb ("duckdb_clear_bindings" %clear-bindings) :int (stmt :pointer))
+(defduckdb ("duckdb_bind_null" %bind-null) :int (stmt :pointer) (i idx))
+(defduckdb ("duckdb_bind_boolean" %bind-boolean) :int (stmt :pointer) (i idx) (v :bool))
+(defduckdb ("duckdb_bind_int64" %bind-int64) :int (stmt :pointer) (i idx) (v :int64))
+(defduckdb ("duckdb_bind_double" %bind-double) :int (stmt :pointer) (i idx) (v :double))
+(defduckdb ("duckdb_bind_varchar_length" %bind-varchar-length) :int
   (stmt :pointer) (i idx) (v :pointer) (len idx))
-(cffi:defcfun ("duckdb_bind_blob" %bind-blob) :int
+(defduckdb ("duckdb_bind_blob" %bind-blob) :int
   (stmt :pointer) (i idx) (data :pointer) (len idx))
-(cffi:defcfun ("duckdb_execute_prepared" %execute-prepared) :int
+(defduckdb ("duckdb_execute_prepared" %execute-prepared) :int
   (stmt :pointer) (out-result :pointer))
 
 ;;; data chunks / vectors / logical types
-(cffi:defcfun ("duckdb_data_chunk_get_size" %chunk-size) idx (chunk :pointer))
-(cffi:defcfun ("duckdb_data_chunk_get_column_count" %chunk-column-count) idx (chunk :pointer))
-(cffi:defcfun ("duckdb_data_chunk_get_vector" %chunk-vector) :pointer (chunk :pointer) (col idx))
-(cffi:defcfun ("duckdb_destroy_data_chunk" %destroy-chunk) :void (chunk-ptr :pointer))
-(cffi:defcfun ("duckdb_vector_get_data" %vector-data) :pointer (vec :pointer))
-(cffi:defcfun ("duckdb_vector_get_validity" %vector-validity) :pointer (vec :pointer))
-(cffi:defcfun ("duckdb_vector_get_column_type" %vector-type) :pointer (vec :pointer))
-(cffi:defcfun ("duckdb_list_vector_get_child" %list-child) :pointer (vec :pointer))
-(cffi:defcfun ("duckdb_list_vector_get_size" %list-size) idx (vec :pointer))
-(cffi:defcfun ("duckdb_array_vector_get_child" %array-child) :pointer (vec :pointer))
-(cffi:defcfun ("duckdb_struct_vector_get_child" %struct-child) :pointer (vec :pointer) (i idx))
-(cffi:defcfun ("duckdb_get_type_id" %type-id) :int (type :pointer))
-(cffi:defcfun ("duckdb_destroy_logical_type" %destroy-logical-type) :void (type-ptr :pointer))
-(cffi:defcfun ("duckdb_decimal_scale" %decimal-scale) :uint8 (type :pointer))
-(cffi:defcfun ("duckdb_decimal_internal_type" %decimal-internal-type) :int (type :pointer))
-(cffi:defcfun ("duckdb_enum_internal_type" %enum-internal-type) :int (type :pointer))
-(cffi:defcfun ("duckdb_enum_dictionary_value" %enum-dictionary-value) :pointer
+(defduckdb ("duckdb_data_chunk_get_size" %chunk-size) idx (chunk :pointer))
+(defduckdb ("duckdb_data_chunk_get_column_count" %chunk-column-count) idx (chunk :pointer))
+(defduckdb ("duckdb_data_chunk_get_vector" %chunk-vector) :pointer (chunk :pointer) (col idx))
+(defduckdb ("duckdb_destroy_data_chunk" %destroy-chunk) :void (chunk-ptr :pointer))
+(defduckdb ("duckdb_vector_get_data" %vector-data) :pointer (vec :pointer))
+(defduckdb ("duckdb_vector_get_validity" %vector-validity) :pointer (vec :pointer))
+(defduckdb ("duckdb_vector_get_column_type" %vector-type) :pointer (vec :pointer))
+(defduckdb ("duckdb_list_vector_get_child" %list-child) :pointer (vec :pointer))
+(defduckdb ("duckdb_list_vector_get_size" %list-size) idx (vec :pointer))
+(defduckdb ("duckdb_array_vector_get_child" %array-child) :pointer (vec :pointer))
+(defduckdb ("duckdb_struct_vector_get_child" %struct-child) :pointer (vec :pointer) (i idx))
+(defduckdb ("duckdb_get_type_id" %type-id) :int (type :pointer))
+(defduckdb ("duckdb_destroy_logical_type" %destroy-logical-type) :void (type-ptr :pointer))
+(defduckdb ("duckdb_decimal_scale" %decimal-scale) :uint8 (type :pointer))
+(defduckdb ("duckdb_decimal_internal_type" %decimal-internal-type) :int (type :pointer))
+(defduckdb ("duckdb_enum_internal_type" %enum-internal-type) :int (type :pointer))
+(defduckdb ("duckdb_enum_dictionary_value" %enum-dictionary-value) :pointer
   (type :pointer) (i idx))
-(cffi:defcfun ("duckdb_list_type_child_type" %list-child-type) :pointer (type :pointer))
-(cffi:defcfun ("duckdb_array_type_child_type" %array-child-type) :pointer (type :pointer))
-(cffi:defcfun ("duckdb_array_type_array_size" %array-size) idx (type :pointer))
-(cffi:defcfun ("duckdb_struct_type_child_count" %struct-child-count) idx (type :pointer))
-(cffi:defcfun ("duckdb_struct_type_child_name" %struct-child-name) :pointer (type :pointer) (i idx))
-(cffi:defcfun ("duckdb_struct_type_child_type" %struct-child-type) :pointer (type :pointer) (i idx))
+(defduckdb ("duckdb_list_type_child_type" %list-child-type) :pointer (type :pointer))
+(defduckdb ("duckdb_array_type_child_type" %array-child-type) :pointer (type :pointer))
+(defduckdb ("duckdb_array_type_array_size" %array-size) idx (type :pointer))
+(defduckdb ("duckdb_struct_type_child_count" %struct-child-count) idx (type :pointer))
+(defduckdb ("duckdb_struct_type_child_name" %struct-child-name) :pointer (type :pointer) (i idx))
+(defduckdb ("duckdb_struct_type_child_type" %struct-child-type) :pointer (type :pointer) (i idx))
 
 ;;; appender
-(cffi:defcfun ("duckdb_appender_create" %appender-create) :int
+(defduckdb ("duckdb_appender_create" %appender-create) :int
   (conn :pointer) (schema :pointer) (table :string) (out :pointer))
-(cffi:defcfun ("duckdb_appender_error" %appender-error) :string (app :pointer))
-(cffi:defcfun ("duckdb_appender_flush" %appender-flush) :int (app :pointer))
-(cffi:defcfun ("duckdb_appender_close" %appender-close) :int (app :pointer))
-(cffi:defcfun ("duckdb_appender_destroy" %appender-destroy) :int (app-ptr :pointer))
-(cffi:defcfun ("duckdb_appender_end_row" %appender-end-row) :int (app :pointer))
-(cffi:defcfun ("duckdb_append_null" %append-null) :int (app :pointer))
-(cffi:defcfun ("duckdb_append_bool" %append-bool) :int (app :pointer) (v :bool))
-(cffi:defcfun ("duckdb_append_int64" %append-int64) :int (app :pointer) (v :int64))
-(cffi:defcfun ("duckdb_append_double" %append-double) :int (app :pointer) (v :double))
-(cffi:defcfun ("duckdb_append_varchar_length" %append-varchar-length) :int
+(defduckdb ("duckdb_appender_error" %appender-error) :string (app :pointer))
+(defduckdb ("duckdb_appender_flush" %appender-flush) :int (app :pointer))
+(defduckdb ("duckdb_appender_close" %appender-close) :int (app :pointer))
+(defduckdb ("duckdb_appender_destroy" %appender-destroy) :int (app-ptr :pointer))
+(defduckdb ("duckdb_appender_end_row" %appender-end-row) :int (app :pointer))
+(defduckdb ("duckdb_append_null" %append-null) :int (app :pointer))
+(defduckdb ("duckdb_append_bool" %append-bool) :int (app :pointer) (v :bool))
+(defduckdb ("duckdb_append_int64" %append-int64) :int (app :pointer) (v :int64))
+(defduckdb ("duckdb_append_double" %append-double) :int (app :pointer) (v :double))
+(defduckdb ("duckdb_append_varchar_length" %append-varchar-length) :int
   (app :pointer) (v :pointer) (len idx))
-(cffi:defcfun ("duckdb_append_blob" %append-blob) :int (app :pointer) (data :pointer) (len idx))
+(defduckdb ("duckdb_append_blob" %append-blob) :int (app :pointer) (data :pointer) (len idx))
 
 ;;; shim (by-value duckdb_result)
-(cffi:defcfun ("cl_stack_duckdb_shim_abi" %shim-abi) :int)
-(cffi:defcfun ("cl_stack_duckdb_shim_result_size" %shim-result-size) :size)
-(cffi:defcfun ("cl_stack_duckdb_fetch_chunk" %shim-fetch-chunk) :pointer
+(defduckdb ("cl_stack_duckdb_shim_abi" %shim-abi) :int)
+(defduckdb ("cl_stack_duckdb_shim_result_size" %shim-result-size) :size)
+(defduckdb ("cl_stack_duckdb_fetch_chunk" %shim-fetch-chunk) :pointer
   (fn :pointer) (result :pointer))
-(cffi:defcfun ("cl_stack_duckdb_result_return_type" %shim-result-return-type) :int
+(defduckdb ("cl_stack_duckdb_result_return_type" %shim-result-return-type) :int
   (fn :pointer) (result :pointer))
 
 (defun %function-pointer (name)
