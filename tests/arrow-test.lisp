@@ -264,3 +264,57 @@
         ;; the allocation per chunk (headers, no per-value work).
         (ok (< (/ bytes batches) 8192)
             (format nil "~d bytes consed per batch (~d batches)" (round bytes batches) batches))))))
+
+(defparameter *decimal-sql*
+  "SELECT * FROM (VALUES
+     (1.5::DECIMAL(4, 1), 1234567.89::DECIMAL(9, 2), -12345678901234.5678::DECIMAL(18, 4),
+      9999999999999999999999999999.9999999999::DECIMAL(38, 10), 3.00::DECIMAL(10, 2),
+      (-170141183460469231731687303715884105727)::HUGEINT),
+     (-999.9::DECIMAL(4, 1), -0.01::DECIMAL(9, 2), 0.0001::DECIMAL(18, 4),
+      -9999999999999999999999999999.9999999999::DECIMAL(38, 10), 0::DECIMAL(10, 2), 0::HUGEINT),
+     (NULL, NULL, NULL, NULL, NULL, NULL))
+   t(d4, d9, d18, d38, whole, huge)")
+
+(deftest arrow-c-data-decimals
+  "DECIMAL (every DuckDB internal width) and HUGEINT import over the C Data
+   Interface as their values, the same the copying path decodes."
+  (with-conn (c)
+    (ok (every #'identity
+               (ddb:with-result (r (ddb:execute c *decimal-sql* nil))
+                 (let ((plan (stack-duckdb-arrow::%c-plan r (stack-duckdb-arrow::%result-schema r))))
+                   (unwind-protect (stack-duckdb-arrow::c-plan-select plan)
+                     (stack-duckdb-arrow::%destroy-plan plan)))))
+        "every decimal column takes the C Data path")
+    (let ((new (stack-duckdb-arrow:query-arrow c *decimal-sql*))
+          (old (let ((stack-duckdb-arrow:*c-data* nil)) (stack-duckdb-arrow:query-arrow c *decimal-sql*))))
+      (ok (equal '(3/2 -9999/10 :null) (col new "d4")))
+      (ok (equal '(123456789/100 -1/100 :null) (col new "d9")))
+      (ok (equal '(-123456789012345678/10000 1/10000 :null) (col new "d18")))
+      (ok (equal (list (/ (1- (expt 10 38)) (expt 10 10)) (- (/ (1- (expt 10 38)) (expt 10 10))) :null)
+                 (col new "d38")))
+      (ok (equal '(3 0 :null) (col new "whole")) "3.00 is 3, not 0.03")
+      (ok (equal (list (- 1 (expt 2 127)) 0 :null) (col new "huge")))
+      (dolist (name '("d4" "d9" "d18" "d38" "whole" "huge"))
+        (ok (equal (col old name) (col new name)) (format nil "~a: C Data = copying path" name)))
+      (ok (equal '((:decimal 4 1) (:decimal 9 2) (:decimal 18 4) (:decimal 38 10) (:decimal 10 2) (:decimal 38 0))
+                 (mapcar #'arrow-protocol:arrow-field-type
+                         (arrow-protocol:arrow-schema-fields (arrow-protocol:arrow-table-schema new)))))
+      ;; through IPC and Parquet and back into DuckDB over C Data
+      (dolist (format '(:arrow :parquet))
+        (let ((back (arrow-protocol:decode (arrow-protocol:encode new :format format) :format format)))
+          (dolist (name '("d4" "d9" "d18" "d38" "whole" "huge"))
+            (ok (equal (col new name) (col back name)) (format nil "~a via ~a" name format)))))
+      (ok (= 3 (stack-duckdb-arrow:append-arrow-table c "decs" new :create t :via :c-data)))
+      ;; huge comes back as DECIMAL(38, 0) holding 39 digits, which DuckDB
+      ;; stores but cannot cast to compare: check the others
+      (ok (equal '((0)) (rows c (format nil "SELECT count(*) FROM (SELECT * EXCLUDE (huge) FROM (~a)
+                                                EXCEPT ALL SELECT * EXCLUDE (huge) FROM decs)"
+                                        *decimal-sql*)))
+          "DuckDB reads the exported decimals back"))))
+
+(deftest duckdb-type-sql-wide-decimals
+  "DuckDB DECIMAL stops at 38 digits: wider integers become HUGEINT, wider
+   fractional decimals are refused instead of losing their fraction."
+  (ok (equal "DECIMAL(38, 10)" (stack-duckdb-arrow:duckdb-type-sql '(:decimal 38 10))))
+  (ok (equal "HUGEINT" (stack-duckdb-arrow:duckdb-type-sql '(:decimal 39 0))))
+  (ok (signals (stack-duckdb-arrow:duckdb-type-sql '(:decimal 40 3)) 'ddb:duckdb-unsupported-type)))
