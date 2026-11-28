@@ -1,7 +1,8 @@
 (defpackage #:cl-stack-duckdb/arrow
   (:use #:cl)
   (:nicknames #:stack-duckdb-arrow)
-  (:local-nicknames (#:ddb #:cl-stack-duckdb) (#:arrow #:arrow-protocol))
+  (:local-nicknames (#:ddb #:cl-stack-duckdb) (#:arrow #:arrow-protocol)
+                    (#:buf #:buffer-protocol))
   (:export #:query-arrow
            #:result-to-arrow
            #:arrow-type-of
@@ -13,7 +14,13 @@
 ;;; DuckDB results ⇄ arrow-protocol tables.
 ;;;
 ;;; - One record batch per DuckDB data chunk (≤ 2048 rows).
-;;; - Values are copied (and boxed): zero-copy is egao1980/arrow-protocol#8.
+;;; - Fixed-width columns (integers, floats, DATE, TIME, TIMESTAMP*) are
+;;;   copied straight from the chunk's vector memory into typed Arrow
+;;;   storage (one memcpy, plus the validity mask), VARCHAR / BLOB bytes go
+;;;   into the utf8 / binary buffer without Lisp strings, BOOLEAN is packed
+;;;   from DuckDB's byte per value. Everything else (DECIMAL, HUGEINT, UUID,
+;;;   ENUM, INTERVAL, nested) decodes through Lisp values. Zero-copy import
+;;;   (Arrow C Data Interface) is egao1980/arrow-protocol#8 phase 2.
 ;;; - Temporal columns carry epoch units, as arrow-protocol expects:
 ;;;   DATE → date32 days, TIME → time64 µs, TIMESTAMP* → timestamp in its unit
 ;;;   (TIMESTAMPTZ as UTC). HUGEINT / UHUGEINT → decimal(38, 0), like DuckDB's
@@ -72,6 +79,89 @@
              v))
         (t v)))
 
+(defun %little-endian-p ()
+  (cffi:with-foreign-object (p :uint16)
+    (setf (cffi:mem-ref p :uint16) 1)
+    (= 1 (cffi:mem-ref p :uint8))))
+
+(defvar *typed-copy* (%little-endian-p)
+  "True when DuckDB vector memory may be copied into Arrow storage as is:
+   both are little-endian only on a little-endian host. NIL decodes every
+   column through Lisp values.")
+
+(defun %direct-element-type (kind)
+  "buffer-protocol element type of a DuckDB vector of KIND whose memory is
+   the Arrow layout, or NIL."
+  (case kind
+    (:tinyint :i8) (:smallint :i16) (:integer :i32) (:bigint :i64)
+    (:utinyint :u8) (:usmallint :u16) (:uinteger :u32) (:ubigint :u64)
+    (:float :f32) (:double :f64)
+    (:date :i32)
+    ((:time :time-ns :timestamp :timestamp-s :timestamp-ms :timestamp-ns
+      :timestamp-tz :timestamp-tz-ns)
+     :i64)))
+
+(defun %validity-octets (validity count)
+  "DuckDB's uint64 validity words → (values octets-or-nil null-count).
+   On a little-endian host the words' bytes are Arrow's LSB-first bitmap."
+  (if (cffi:null-pointer-p validity)
+      (values nil 0)
+      (let* ((octets (buf:foreign-to-vector validity (ceiling count 8) :element-type :u8))
+             (rest (mod count 8))
+             (valid (+ (loop for k below (floor count 8) sum (logcount (aref octets k)))
+                       (if (plusp rest)
+                           (logcount (ldb (byte rest 0) (aref octets (floor count 8))))
+                           0))))
+        (if (= valid count)
+            (values nil 0)
+            (values octets (- count valid))))))
+
+(defun %typed-column (vec kind arrow-type count)
+  "ARROW-ARRAY of COUNT rows of DuckDB vector VEC, or NIL when KIND has no
+   direct layout."
+  (let ((data (ddb::%vector-data vec))
+        (et (%direct-element-type kind)))
+    (unless (or et (member kind '(:boolean :varchar :blob)))
+      (return-from %typed-column nil))
+    (multiple-value-bind (validity nulls) (%validity-octets (ddb::%vector-validity vec) count)
+      (cond
+        (et
+         (arrow:make-typed-arrow-array arrow-type (buf:foreign-to-vector data count :element-type et)
+                                       :validity validity :null-count nulls))
+        ((eq kind :boolean)
+         (let ((bits (make-array (ceiling count 8) :element-type '(unsigned-byte 8)
+                                                   :initial-element 0)))
+           (dotimes (i count)
+             (unless (zerop (cffi:mem-aref data :uint8 i))
+               (setf (aref bits (ash i -3)) (logior (aref bits (ash i -3)) (ash 1 (logand i 7))))))
+           (arrow:make-typed-arrow-array arrow-type bits :length count
+                                                         :validity validity :null-count nulls)))
+        ((member kind '(:varchar :blob))
+         (let ((octets (buf:make-octet-builder (* 16 (max 1 count))))
+               (offsets (make-array (1+ count) :element-type '(signed-byte 32) :initial-element 0)))
+           (dotimes (i count)
+             (when (or (null validity) (logbitp (logand i 7) (aref validity (ash i -3))))
+               (multiple-value-bind (ptr len) (ddb::%string-bytes data i)
+                 (buf:builder-append-foreign octets ptr len)))
+             (setf (aref offsets (1+ i)) (buf:builder-length octets)))
+           (arrow:make-typed-arrow-array arrow-type (buf:builder-octets octets)
+                                         :offsets offsets
+                                         :validity validity :null-count nulls)))))))
+
+(defun %boxed-column (chunk c arrow-type)
+  (arrow:make-arrow-array
+   arrow-type (map 'vector (lambda (v) (%arrow-value arrow-type v))
+                   (ddb:chunk-column-values chunk c))))
+
+(defun %chunk-column (chunk c arrow-type)
+  "Column C of CHUNK as an ARROW-ARRAY of ARROW-TYPE."
+  (or (and *typed-copy*
+           (let ((vec (ddb::%chunk-vector (ddb::%live chunk (ddb::%handle chunk) "chunk") c)))
+             (ddb::with-logical-type (type (ddb::%vector-type vec))
+               (%typed-column vec (%type-kind type) arrow-type (ddb:chunk-row-count chunk)))))
+      (let ((ddb:*temporal-format* :raw))
+        (%boxed-column chunk c arrow-type))))
+
 (defun result-to-arrow (result)
   "Read every remaining chunk of RESULT (a cl-stack-duckdb RESULT) into an arrow-table."
   (let* ((names (ddb:result-column-names result))
@@ -82,15 +172,10 @@
          (schema (arrow:make-arrow-schema
                   (mapcar (lambda (n ty) (arrow:make-arrow-field :name n :type ty)) names types)))
          (batches '()))
-    (let ((ddb:*temporal-format* :raw))
-      (ddb:do-chunks (chunk result)
-        (push (arrow:make-record-batch
-               schema
-               (loop for c from 0 for ty in types
-                     collect (arrow:make-arrow-array
-                              ty (map 'vector (lambda (v) (%arrow-value ty v))
-                                      (ddb:chunk-column-values chunk c)))))
-              batches)))
+    (ddb:do-chunks (chunk result)
+      (push (arrow:make-record-batch
+             schema (loop for c from 0 for ty in types collect (%chunk-column chunk c ty)))
+            batches))
     (arrow:make-table schema :batches (nreverse batches))))
 
 (defun query-arrow (conn sql &optional params)
