@@ -29,6 +29,22 @@ sql-protocol driver is `sql-backend-duckdb` (separate repo).
       (stack-duckdb:append-row a (list 1 "click" 0.5d0)))))
 ```
 
+## Arrow
+
+`cl-stack-duckdb/arrow` (adds `arrow-protocol`) moves tables between DuckDB and [arrow-protocol](https://github.com/egao1980/arrow-protocol):
+
+```lisp
+(asdf:load-system "cl-stack-duckdb/arrow")
+(let ((tb (stack-duckdb-arrow:query-arrow conn "SELECT * FROM read_parquet('events/*.parquet')")))
+  (arrow-protocol:encode tb :format :arrow)                       ; IPC file
+  (stack-duckdb-arrow:append-arrow-table conn "copy" tb :create t)) ; back into DuckDB
+```
+
+- `query-arrow` / `result-to-arrow`: one record batch per data chunk. DECIMAL keeps precision and scale, HUGEINT is `decimal(38, 0)`, DATE `date32`, TIME `time64 µs`, TIMESTAMP* `timestamp` in its unit (TIMESTAMPTZ as UTC), ENUM and UUID `utf8`, INTERVAL a struct (months, days, micros); LIST / ARRAY → `list`, STRUCT, MAP.
+- `append-arrow-table conn table arrow-table &key create via`: the appender for flat schemas; nested schemas (`:auto`, or `:via :parquet`) go through a Parquet file written by arrow-protocol and read with `read_parquet`. `duckdb-type-sql` maps an Arrow type to the DuckDB column type.
+- Through sql-protocol: `(stack-duckdb-arrow:query-arrow (sql-protocol:raw-connection c) sql)`.
+- Values are copied; zero-copy (Arrow C Data Interface) is [arrow-protocol#8](https://github.com/egao1980/arrow-protocol/issues/8).
+
 ## Values
 
 | DuckDB | Lisp |

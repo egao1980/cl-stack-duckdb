@@ -1,5 +1,5 @@
 (defsystem "cl-stack-duckdb"
-  :version "2.0.1.0"
+  :version "2.0.1.1"
   :description "DuckDB native overlays + thin CFFI over the stable DuckDB C API"
   :author "egao1980"
   :license "MIT"
@@ -20,14 +20,21 @@
   ;; Overlays: lib/<os>-<arch>/ per platform, from the :native-library components.
   :properties (:cl-repo (:provides ("cl-stack-duckdb"))))
 
+(defsystem "cl-stack-duckdb/arrow"
+  :description "cl-stack-duckdb results as arrow-protocol tables, and arrow tables into DuckDB"
+  :depends-on ("cl-stack-duckdb" "arrow-protocol")
+  :pathname "src"
+  :components ((:file "arrow")))
+
 (defsystem "cl-stack-duckdb/tests"
-  :depends-on ("cl-stack-duckdb" "rove" "float-features")
+  :depends-on ("cl-stack-duckdb" "cl-stack-duckdb/arrow" "cl-stack-snappy" "rove" "float-features")
   :pathname "tests"
   :serial t
   :components ((:file "package")
                (:file "api-test")
                (:file "types-test")
-               (:file "appender-test"))
+               (:file "appender-test")
+               (:file "arrow-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))
