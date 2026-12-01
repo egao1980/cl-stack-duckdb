@@ -18,6 +18,16 @@
 (define-condition duckdb-appender-error (duckdb-error) ()
   (:documentation "An appender call failed."))
 
+(define-condition duckdb-precision-loss (duckdb-error)
+  ((column :initarg :column :reader duckdb-precision-loss-column)
+   (value :initarg :value :reader duckdb-precision-loss-value))
+  (:report (lambda (c s)
+             (format s "Column ~a: ~a ns does not fit DuckDB's INTERVAL, which counts ~
+                        microseconds (CONTINUE appends the values cut to microseconds)"
+                     (duckdb-precision-loss-column c) (duckdb-precision-loss-value c))))
+  (:documentation "Appending would drop part of a value: a (:duration :ns) value that is
+   not a whole number of microseconds. Restart CONTINUE appends it cut."))
+
 (define-condition duckdb-unsupported-type (duckdb-error)
   ((type-name :initarg :type-name :reader duckdb-unsupported-type-name))
   (:report (lambda (c s)

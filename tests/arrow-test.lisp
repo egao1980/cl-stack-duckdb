@@ -334,3 +334,44 @@
       (let ((back (stack-duckdb-arrow:query-arrow c "SELECT * FROM ns")))
         (ok (equal '(5 :null 1) (col back "t")))
         (ok (equal '(2 :null 1) (col back "ts")))))))
+
+;;; #7: a refused :create leaves no table; nanosecond durations that INTERVAL
+;;; cannot hold are reported.
+
+(defun %table-exists-p (conn name)
+  (plusp (one conn "SELECT count(*) FROM information_schema.tables WHERE table_name = ?"
+              (list name))))
+
+(deftest append-arrow-table-create-is-dropped-on-refusal
+  (with-conn (c)
+    (let ((tb (arrow-protocol:make-table
+               (arrow-protocol:make-arrow-schema
+                (list (arrow-protocol:make-arrow-field :name "h" :type :float16)))
+               :columns (list (arrow-protocol:make-arrow-array :float16 '(1.5 :null))))))
+      (ok (signals (stack-duckdb-arrow:append-arrow-table c "f16" tb :create t :via :c-data)
+                   'ddb:duckdb-appender-error)
+          "DuckDB refuses float16 over C Data")
+      (ng (%table-exists-p c "f16") "the table CREATE made is gone")
+      (ok (= 2 (stack-duckdb-arrow:append-arrow-table c "f16" tb :create t))
+          ":auto falls back to the appender")
+      (ok (equalp '((1.5) (:null)) (rows c "SELECT h FROM f16 ORDER BY h NULLS LAST"))))))
+
+(deftest append-arrow-table-duration-ns-precision
+  (with-conn (c)
+    (flet ((table (values)
+             (arrow-protocol:make-table
+              (arrow-protocol:make-arrow-schema
+               (list (arrow-protocol:make-arrow-field :name "d" :type '(:duration :ns))))
+              :columns (list (arrow-protocol:make-arrow-array '(:duration :ns) values)))))
+      (ok (= 2 (stack-duckdb-arrow:append-arrow-table c "whole" (table '(2000 :null)) :create t))
+          "whole microseconds append without a condition")
+      (let ((e (handler-case
+                   (stack-duckdb-arrow:append-arrow-table c "cut" (table '(1000 1)) :create t)
+                 (ddb:duckdb-precision-loss (e) e))))
+        (ok (typep e 'ddb:duckdb-precision-loss))
+        (ok (equal "d" (ddb:duckdb-precision-loss-column e)))
+        (ok (eql 1 (ddb:duckdb-precision-loss-value e)))
+        (ng (%table-exists-p c "cut") "nothing is created"))
+      (ok (= 2 (handler-bind ((ddb:duckdb-precision-loss #'continue))
+                 (stack-duckdb-arrow:append-arrow-table c "cut" (table '(1000 1)) :create t)))
+          "CONTINUE appends the values cut"))))

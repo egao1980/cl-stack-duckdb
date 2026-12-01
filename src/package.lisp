@@ -11,6 +11,9 @@
            #:duckdb-query-error
            #:duckdb-query-error-sql
            #:duckdb-appender-error
+           #:duckdb-precision-loss
+           #:duckdb-precision-loss-column
+           #:duckdb-precision-loss-value
            #:duckdb-unsupported-type
            #:duckdb-unsupported-type-name
            ;; database / connection

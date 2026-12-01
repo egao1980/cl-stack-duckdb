@@ -495,13 +495,52 @@
   (let* ((schema (arrow:arrow-table-schema table))
          (fields (arrow:arrow-schema-fields schema))
          (fallback (if (some (lambda (f) (%nested-p (arrow:arrow-field-type f))) fields)
-                       :parquet :appender)))
-    (when create
-      (ddb:destroy-result
-       (ddb:query conn (format nil "CREATE TABLE ~a (~{~a~^, ~})" (%quote table-name)
-                               (mapcar (lambda (f) (format nil "~a ~a" (%quote (arrow:arrow-field-name f))
-                                                           (duckdb-type-sql (arrow:arrow-field-type f))))
-                                       fields)))))
+                       :parquet :appender))
+         (created nil)
+         (done nil))
+    (%check-duration-precision table fields)
+    (unwind-protect
+         (progn
+           (when create
+             (ddb:destroy-result
+              (ddb:query conn (format nil "CREATE TABLE ~a (~{~a~^, ~})" (%quote table-name)
+                                      (mapcar (lambda (f) (format nil "~a ~a" (%quote (arrow:arrow-field-name f))
+                                                                  (duckdb-type-sql (arrow:arrow-field-type f))))
+                                              fields))))
+             (setf created t))
+           (%append-table conn table-name table fields via fallback)
+           (setf done t))
+      ;; #7: a table CREATE made is dropped when the append fails, so a
+      ;; refused schema leaves nothing behind
+      (when (and created (not done))
+        (ignore-errors
+         (ddb:destroy-result
+          (ddb:query conn (format nil "DROP TABLE IF EXISTS ~a" (%quote table-name)))))))
+    (arrow:arrow-table-num-rows table)))
+
+(defun %check-duration-precision (table fields)
+  "Signal DUCKDB-PRECISION-LOSS for the first (:duration :ns) value of each
+   top-level column that is not a whole number of microseconds: INTERVAL
+   counts microseconds and DuckDB cuts the rest silently (#7). CONTINUE
+   accepts the cut for that column."
+  (loop for f in fields
+        for i from 0
+        when (equal (arrow:normalize-arrow-type (arrow:arrow-field-type f)) '(:duration :ns))
+          do (block column
+               (dolist (batch (arrow:arrow-table-batches table))
+                 (let ((col (nth i (arrow:arrow-record-batch-columns batch))))
+                   (dotimes (j (arrow:arrow-record-batch-length batch))
+                     (let ((v (arrow:array-ref col j)))
+                       (when (and (integerp v) (/= 0 (mod v 1000)))
+                         (restart-case (error 'ddb:duckdb-precision-loss
+                                              :column (arrow:arrow-field-name f) :value v)
+                           (continue ()
+                             :report "Append the values cut to microseconds"
+                             (return-from column)))))))))))
+
+(defun %append-table (conn table-name table fields via fallback)
+  "Append TABLE to TABLE-NAME by VIA (see APPEND-ARROW-TABLE)."
+  (progn
     (when (eq via :auto)
       (setf via (if (%append-c-data conn table-name table) :done fallback)))
     (when (and (eq via :c-data) (not (%append-c-data conn table-name table)))
@@ -529,8 +568,7 @@
                 (ddb:destroy-result
                  (ddb:query conn (format nil "INSERT INTO ~a SELECT * FROM read_parquet('~a')"
                                          (%quote table-name) (substitute-quote path)))))
-           (uiop:delete-file-if-exists path)))))
-    (arrow:arrow-table-num-rows table)))
+           (uiop:delete-file-if-exists path)))))))
 
 (defun substitute-quote (s)
   (with-output-to-string (o)
