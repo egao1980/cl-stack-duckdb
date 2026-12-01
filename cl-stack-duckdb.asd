@@ -1,5 +1,5 @@
 (defsystem "cl-stack-duckdb"
-  :version "2.0.1.5"
+  :version "2.0.1.6"
   :description "DuckDB native overlays + thin CFFI over the stable DuckDB C API"
   :author "egao1980"
   :license "MIT"
