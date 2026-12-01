@@ -372,6 +372,28 @@
         (ok (equal "d" (ddb:duckdb-precision-loss-column e)))
         (ok (eql 1 (ddb:duckdb-precision-loss-value e)))
         (ng (%table-exists-p c "cut") "nothing is created"))
-      (ok (= 2 (handler-bind ((ddb:duckdb-precision-loss #'continue))
-                 (stack-duckdb-arrow:append-arrow-table c "cut" (table '(1000 1)) :create t)))
-          "CONTINUE appends the values cut"))))
+      (ok (= 3 (handler-bind ((ddb:duckdb-precision-loss #'continue))
+                 (stack-duckdb-arrow:append-arrow-table c "cut" (table '(1000 1 :null)) :create t)))
+          "CONTINUE appends the values cut")
+      (ok (equal '(("INTERVAL")) (rows c "SELECT DISTINCT typeof(d) FROM cut WHERE d IS NOT NULL")))
+      (ok (equal '((1000) (0)) (rows c "SELECT epoch_ns(d) FROM cut WHERE d IS NOT NULL ORDER BY 1 DESC")))
+      ;; SPLIT-NANOS: INTERVAL plus d_nanos
+      (handler-bind ((ddb:duckdb-precision-loss
+                       (lambda (e) (declare (ignore e))
+                         (invoke-restart 'stack-duckdb-arrow:split-nanos))))
+        (stack-duckdb-arrow:append-arrow-table c "split" (table '(1500 -1 :null)) :create t))
+      (ok (equal '(("d" "INTERVAL") ("d_nanos" "SMALLINT"))
+                 (rows c "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'split' ORDER BY ordinal_position")))
+      (ok (equal '((1500) (-1) (:null))
+                 (rows c "SELECT epoch_ns(d) + d_nanos FROM split ORDER BY 1 DESC NULLS LAST"))
+          "epoch_ns(d) + d_nanos gives the nanoseconds back")
+      ;; USE-BIGINT
+      (handler-bind ((ddb:duckdb-precision-loss
+                       (lambda (e) (declare (ignore e))
+                         (invoke-restart 'stack-duckdb-arrow:use-bigint))))
+        (stack-duckdb-arrow:append-arrow-table c "big" (table '(1500 1)) :create t))
+      (ok (equal '((1500 "BIGINT") (1 "BIGINT")) (rows c "SELECT d, typeof(d) FROM big ORDER BY d DESC")))
+      ;; chosen up front, no condition
+      (ok (= 1 (stack-duckdb-arrow:append-arrow-table c "big2" (table '(7)) :create t
+                                                      :duration-ns :bigint)))
+      (ok (equal '((7)) (rows c "SELECT d FROM big2"))))))

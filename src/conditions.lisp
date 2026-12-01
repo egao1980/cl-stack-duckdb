@@ -23,10 +23,13 @@
    (value :initarg :value :reader duckdb-precision-loss-value))
   (:report (lambda (c s)
              (format s "Column ~a: ~a ns does not fit DuckDB's INTERVAL, which counts ~
-                        microseconds (CONTINUE appends the values cut to microseconds)"
+                        microseconds (restarts: CONTINUE cuts to microseconds, SPLIT-NANOS adds a ~
+                        <name>_nanos column, USE-BIGINT stores BIGINT nanoseconds)"
                      (duckdb-precision-loss-column c) (duckdb-precision-loss-value c))))
   (:documentation "Appending would drop part of a value: a (:duration :ns) value that is
-   not a whole number of microseconds. Restart CONTINUE appends it cut."))
+   not a whole number of microseconds. Restarts (stack-duckdb-arrow): CONTINUE stores
+   INTERVAL cut to microseconds, SPLIT-NANOS stores INTERVAL plus <name>_nanos (SMALLINT,
+   0-999), USE-BIGINT stores BIGINT nanoseconds."))
 
 (define-condition duckdb-unsupported-type (duckdb-error)
   ((type-name :initarg :type-name :reader duckdb-unsupported-type-name))

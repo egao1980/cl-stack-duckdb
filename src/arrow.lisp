@@ -11,7 +11,10 @@
            #:*c-data*
            #:arrow-type-of
            #:duckdb-type-sql
-           #:append-arrow-table))
+           #:append-arrow-table
+           ;; restarts of DUCKDB-PRECISION-LOSS (besides CONTINUE)
+           #:split-nanos
+           #:use-bigint))
 
 (in-package #:cl-stack-duckdb/arrow)
 
@@ -484,21 +487,29 @@
                t))
         (ddb::%destroy-converted-schema conv)))))
 
-(defun append-arrow-table (conn table-name table &key create (via :auto))
+(defun append-arrow-table (conn table-name table &key create (via :auto) (duration-ns :error))
   "Load arrow-table TABLE into DuckDB table TABLE-NAME on CONN.
-   CREATE makes the table from TABLE's schema first. VIA is :C-DATA (the
-   Arrow C Data Interface: no per-value work, zero-copy for foreign / static
-   buffers), :APPENDER (row by row, flat schemas), :PARQUET (any schema:
-   arrow-protocol writes a Parquet file, DuckDB reads it) or :AUTO (C Data,
-   else the appender, or Parquet when a column is nested, if DuckDB refuses
-   the schema or the first rows). Returns the row count."
-  (let* ((schema (arrow:arrow-table-schema table))
+   CREATE makes the table from TABLE's schema first; when the append fails,
+   that table is dropped again. VIA is :C-DATA (the Arrow C Data Interface:
+   no per-value work, zero-copy for foreign / static buffers), :APPENDER (row
+   by row, flat schemas), :PARQUET (any schema: arrow-protocol writes a
+   Parquet file, DuckDB reads it) or :AUTO (C Data, else the appender, or
+   Parquet when a column is nested, if DuckDB refuses the schema or the first
+   rows). Returns the row count.
+   DURATION-NS says how a top-level (:duration :ns) column is stored, since
+   DuckDB's INTERVAL counts microseconds: :ERROR (the default) signals
+   DUCKDB-PRECISION-LOSS when a value is not a whole number of microseconds,
+   with the restarts below; :TRUNCATE stores INTERVAL, cut to microseconds;
+   :SPLIT stores INTERVAL plus a SMALLINT column <name>_nanos with the
+   nanoseconds past the microsecond (0-999); :BIGINT stores BIGINT
+   nanoseconds."
+  (let* ((table (%store-durations table duration-ns))
+         (schema (arrow:arrow-table-schema table))
          (fields (arrow:arrow-schema-fields schema))
          (fallback (if (some (lambda (f) (%nested-p (arrow:arrow-field-type f))) fields)
                        :parquet :appender))
          (created nil)
          (done nil))
-    (%check-duration-precision table fields)
     (unwind-protect
          (progn
            (when create
@@ -518,25 +529,76 @@
           (ddb:query conn (format nil "DROP TABLE IF EXISTS ~a" (%quote table-name)))))))
     (arrow:arrow-table-num-rows table)))
 
-(defun %check-duration-precision (table fields)
-  "Signal DUCKDB-PRECISION-LOSS for the first (:duration :ns) value of each
-   top-level column that is not a whole number of microseconds: INTERVAL
-   counts microseconds and DuckDB cuts the rest silently (#7). CONTINUE
-   accepts the cut for that column."
-  (loop for f in fields
-        for i from 0
-        when (equal (arrow:normalize-arrow-type (arrow:arrow-field-type f)) '(:duration :ns))
-          do (block column
-               (dolist (batch (arrow:arrow-table-batches table))
-                 (let ((col (nth i (arrow:arrow-record-batch-columns batch))))
-                   (dotimes (j (arrow:arrow-record-batch-length batch))
-                     (let ((v (arrow:array-ref col j)))
-                       (when (and (integerp v) (/= 0 (mod v 1000)))
-                         (restart-case (error 'ddb:duckdb-precision-loss
-                                              :column (arrow:arrow-field-name f) :value v)
-                           (continue ()
-                             :report "Append the values cut to microseconds"
-                             (return-from column)))))))))))
+;;; #7: DuckDB has no nanosecond INTERVAL; its own Arrow scan cuts
+;;; duration[ns] to microseconds without a word.
+
+(defun %duration-ns-p (field)
+  (equal (arrow:normalize-arrow-type (arrow:arrow-field-type field)) '(:duration :ns)))
+
+(defun %sub-microsecond-value (column)
+  "The first value of COLUMN that is not a whole number of microseconds, or NIL."
+  (dotimes (j (arrow:arrow-array-length column))
+    (let ((v (arrow:array-ref column j)))
+      (when (and (integerp v) (/= 0 (mod v 1000)))
+        (return v)))))
+
+(defun %duration-mode (field column mode)
+  "How FIELD's COLUMN is stored: :TRUNCATE, :SPLIT or :BIGINT. With MODE
+   :ERROR, signals DUCKDB-PRECISION-LOSS when a value would lose nanoseconds,
+   with restarts CONTINUE (truncate), SPLIT and USE-BIGINT."
+  (if (not (eq mode :error))
+      (progn (check-type mode (member :truncate :split :bigint)) mode)
+      (let ((v (%sub-microsecond-value column)))
+        (if (null v)
+            :truncate
+            (restart-case (error 'ddb:duckdb-precision-loss
+                                 :column (arrow:arrow-field-name field) :value v)
+              (continue ()
+                :report "Store INTERVAL, cut to microseconds"
+                :truncate)
+              (split-nanos ()
+                :report "Store INTERVAL plus a <name>_nanos column with the rest"
+                :split)
+              (use-bigint ()
+                :report "Store BIGINT nanoseconds"
+                :bigint))))))
+
+(defun %store-durations (table mode)
+  "TABLE with each (:duration :ns) column in the shape it is stored in: as
+   is (:truncate), as (:duration :us) plus an :int16 <name>_nanos column
+   (:split), or as :int64 (:bigint)."
+  (let ((fields (arrow:arrow-schema-fields (arrow:arrow-table-schema table))))
+    (if (notany #'%duration-ns-p fields)
+        table
+        (let* ((batch (arrow:combine-batches table))
+               (out-fields '())
+               (out-columns '()))
+          (loop for f in fields
+                for col in (arrow:arrow-record-batch-columns batch)
+                do (flet ((add (field column) (push field out-fields) (push column out-columns))
+                          (vals (fn) (loop for j below (arrow:arrow-array-length col)
+                                           collect (let ((v (arrow:array-ref col j)))
+                                                     (if (eq v :null) v (funcall fn v))))))
+                     (if (not (%duration-ns-p f))
+                         (add f col)
+                         (ecase (%duration-mode f col mode)
+                           (:truncate (add f col))
+                           (:bigint
+                            (add (arrow:make-arrow-field :name (arrow:arrow-field-name f) :type :int64
+                                                         :nullable (arrow:arrow-field-nullable f))
+                                 (arrow:make-arrow-array :int64 (vals #'identity))))
+                           (:split
+                            (add (arrow:make-arrow-field :name (arrow:arrow-field-name f)
+                                                         :type '(:duration :us)
+                                                         :nullable (arrow:arrow-field-nullable f))
+                                 (arrow:make-arrow-array '(:duration :us)
+                                                         (vals (lambda (v) (floor v 1000)))))
+                            (add (arrow:make-arrow-field
+                                  :name (format nil "~a_nanos" (arrow:arrow-field-name f))
+                                  :type :int16 :nullable (arrow:arrow-field-nullable f))
+                                 (arrow:make-arrow-array :int16 (vals (lambda (v) (mod v 1000))))))))))
+          (arrow:make-table (arrow:make-arrow-schema (nreverse out-fields))
+                            :columns (nreverse out-columns))))))
 
 (defun %append-table (conn table-name table fields via fallback)
   "Append TABLE to TABLE-NAME by VIA (see APPEND-ARROW-TABLE)."
