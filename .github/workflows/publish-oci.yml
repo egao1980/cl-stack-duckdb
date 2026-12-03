@@ -17,6 +17,19 @@ on:
         default: "ghcr.io"
 
 jobs:
+  # macOS: self-hosted first, hosted when the Mac is away or for a fork's pull
+  # request (cl-repository#253, #255). Rules: cl-repository
+  # .github/actions/macos-runner.
+  route:
+    runs-on: ubuntu-latest
+    outputs:
+      map: ${{ steps.mac.outputs.map }}
+    steps:
+      - id: mac
+        uses: egao1980/cl-repository/.github/actions/macos-runner@main
+        with:
+          mode: ${{ vars.SELF_HOSTED_MACOS }}
+
   resolve-version:
     runs-on: ubuntu-latest
     outputs:
@@ -40,7 +53,7 @@ jobs:
           echo "package version=$V"
 
   build:
-    needs: resolve-version
+    needs: [route, resolve-version]
     strategy:
       fail-fast: false
       matrix:
@@ -49,7 +62,11 @@ jobs:
           - { os: linux, arch: arm64, runner: ubuntu-24.04-arm }
           - { os: darwin, arch: arm64, runner: macos-latest }
           - { os: windows, arch: amd64, runner: windows-latest }
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.runner] || matrix.runner }}
+    env:
+      # The self-hosted Mac runs a newer macOS than hosted runners: pin the
+      # minimum so both build the same natives (cl-repository#255).
+      MACOSX_DEPLOYMENT_TARGET: "26.0"
     steps:
       - uses: actions/checkout@v5
 
