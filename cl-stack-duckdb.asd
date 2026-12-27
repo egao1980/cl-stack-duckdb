@@ -29,7 +29,7 @@
 
 (defsystem "cl-stack-duckdb/tests"
   :depends-on ("cl-stack-duckdb" "cl-stack-duckdb/arrow" "arrow-protocol/c-data" "buffer-protocol"
-               "cl-stack-snappy" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2") "float-features")
+               (:version "cl-stack-snappy" "1.3.1.5") (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2") "float-features")
   :pathname "tests"
   :serial t
   :components ((:file "package")
